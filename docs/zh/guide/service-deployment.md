@@ -89,6 +89,8 @@ steps:
 - **docker-swarm**: 轮询 stack 服务的副本收敛（running tasks >= desired replicas）；
   失败时采集服务与失败任务日志。（在 docker engine ≥ 26.0 上 stack deploy SDK 使用
   `--detach=false` 由 CLI 自身等待收敛；较旧引擎回退为该轮询。）
+  **远端引擎**下改为执行生成的命令，失败时同样会把证据打进流水线日志：服务与副本数、
+  `UpdateStatus`、task 的 `ERROR` 列、**容器自身的日志**，以及一行 `likely failure cause:`。
 - **kubernetes**: 轮询 Deployment 的 `readyReplicas`；失败时采集 pods 与 events。
 
 ## 私有镜像仓库认证
@@ -137,8 +139,12 @@ steps:
 - **远端必须有 CLI**：远端主机需安装 `docker compose`（v2）/ `docker` CLI / `kubectl`。
 - **就绪检查为尽力而为**：`docker compose up -d --wait`、swarm 的 `--detach=false`
   部署（仅当远端 docker CLI 支持时，Docker ≥ 26.0）或 swarm 副本轮询、以及
-  `kubectl wait --for=condition=Available deployment --all`；失败以步骤失败的形式浮现
-  （无 SDK 级别的富诊断）。
+  `kubectl wait --for=condition=Available deployment --all`。
+- **swarm 失败会自带诊断**：`docker stack deploy` 失败（例如 rollout 因某个 task 失败而
+  `paused`）或副本轮询超时时，生成的命令会先打印服务列表、每个服务的 `UpdateStatus`、
+  任务历史（含 `ERROR` 列）、**容器自身的日志**（`docker logs --tail 100`）、服务日志，
+  以及一行 `likely failure cause:`，再以非 0 退出。compose / kubernetes 的远端部署目前
+  仍只以步骤失败的形式浮现。
 - **私有镜像认证**：`image_registry*` 通过环境变量转发到远端，配合
   `docker login --password-stdin` 使用，凭据不会内嵌到命令或日志行。
 - **`${VAR}` 插值** 发生在远端（步骤环境会转发到引擎会话）；相对路径 / build context

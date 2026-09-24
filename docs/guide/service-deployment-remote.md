@@ -200,10 +200,17 @@ echo "$PIPELINE_SERVICE_REGISTRY_PASS" | docker login -u "$PIPELINE_SERVICE_REGI
 # `docker stack deploy --detach` was added in Docker Engine 26.0.0, so pipeline
 # probes `docker stack deploy --help` instead of hard-coding a version number.
 if docker stack deploy --help 2>/dev/null | grep -q -- '--detach'; then
-  docker stack deploy --detach=false --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'
+  if ! docker stack deploy --detach=false --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'; then
+    pipeline_swarm_failure_diagnostics 'myapp_task_10000'   # see "Swarm failure diagnostics"
+    exit 1
+  fi
 else
-  docker stack deploy --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'
+  if ! docker stack deploy --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'; then
+    pipeline_swarm_failure_diagnostics 'myapp_task_10000'
+    exit 1
+  fi
   # then poll `docker service ls` until every service's running >= desired, up to 180s
+  # (a timeout collects the same diagnostics before failing)
 fi
 ```
 
@@ -216,6 +223,9 @@ fi
   pipeline falls back to a detached deploy and polls replica convergence itself.
 - Readiness polls the stack label `com.docker.stack.namespace=<name>`; on timeout
   the step fails with `docker-swarm: startup timeout`.
+- **On failure the step collects diagnostics** (services/tasks/containers, the
+  containers' own logs, and `UpdateStatus`) before exiting non-zero, so the deploy
+  log carries the cause — see [Swarm failure diagnostics](#swarm-failure-diagnostics).
 
 > **Engine-agnostic**: swap the engine line for
 > `engine: idp://user:pass@10.0.0.5:8838` to deploy the same stack on an idp
@@ -358,6 +368,73 @@ instead of any of these commands.
 | `docker-swarm` | `docker stack deploy --prune --with-registry-auth -c <file> <name>` (`--detach=false` only when the docker CLI supports it, Docker ≥ 26.0) | `--detach=false` waits for convergence; older engines poll `docker service ls` replica convergence |
 | `kubernetes` | `kubectl apply -f <file>` (+ optional `export KUBECONFIG=<path>`) | `kubectl wait --for=condition=Available deployment --all` |
 
+> When a `docker-swarm` deploy fails (`docker stack deploy` returns non-zero, or the
+> replica convergence poll times out) the step **prints diagnostics before failing** —
+> see the next section.
+
+## Swarm failure diagnostics
+
+A failed swarm deploy is rarely explained by the docker CLI itself: it prints
+`service update paused: update paused due to failure or early termination of task ...`
+and exits non-zero, which tells you *that* a task died but not *why*. The generated
+command therefore collects evidence **before** it fails, so the deploy log carries the
+cause and nobody has to SSH into the host to guess. It dumps:
+
+1. the stack's services and replica counts (`docker service ls`);
+2. every service's `UpdateStatus` — the daemon-side `paused` / `failed` reason
+   (including the task id);
+3. `docker service ps --no-trunc` — tasks **and their failed history** (replaced tasks
+   are shown indented; the `ERROR` column is usually the root cause);
+4. the task containers on this node: `state / exit / oom / State.Error` followed by
+   their own stdout+stderr (`docker logs --tail 100`) — an application that dies while
+   starting prints the real error here;
+5. `docker service logs --tail 100` — the only source that also covers tasks scheduled
+   on other nodes;
+6. a one-line `likely failure cause: ...` summary.
+
+Every diagnostic command is best-effort (`|| true`): collecting evidence can never
+change the failure itself. Example (the container cannot reach its database):
+
+```text
+docker-swarm: deploy failed, collecting failure diagnostics ...
+docker-swarm: ---- failure diagnostics (stack: myapp_task_10000) ----
+docker-swarm: service myapp_task_10000_web replicated 0/1 nginx:alpine
+docker-swarm: ---- service myapp_task_10000_web ----
+docker-swarm: update status:
+docker-swarm: {"State":"paused","Message":"update paused due to failure or early termination of task wde1d192l6ssnqg9pemcziby4"}
+docker-swarm: tasks (failed history included):
+ID                         NAME                     ... DESIRED STATE  CURRENT STATE        ERROR
+wde1d192l6ssnqg9pemcziby4  myapp_task_10000_web.1   ... Shutdown       Failed 3 seconds ago "task: non-zero exit (1)"
+docker-swarm: containers of myapp_task_10000_web on this node:
+docker-swarm: container 3f2a1b... state=exited exit=1 oom=false err=
+docker-swarm: logs of container 3f2a1b... (tail 100):
+myapp: connecting to postgres://db:5432 ...
+myapp: FATAL: password authentication failed for user "app"
+docker-swarm: service logs (tail 100):
+myapp_task_10000_web.1.wde1d192l... | myapp: FATAL: password authentication failed for user "app"
+docker-swarm: likely failure cause: task: non-zero exit (1)
+docker-swarm: ---- end of failure diagnostics ----
+docker-swarm: recovery: fix the cause and re-deploy, or roll back with 'docker service update --rollback <stack>_<service>'
+```
+
+`ERROR` column / symptom → cause:
+
+| `ERROR` / symptom | usual cause |
+|-------------------|-------------|
+| `No such image: <repo>:<tag>`, `pull access denied`, `unauthorized: authentication required` | the image name does not match the built artifact, or the swarm node cannot pull from the private registry (wrong `image_registry*` / `--with-registry-auth` credentials) |
+| `no suitable node (scheduling constraints not satisfied ...)` | `deploy.placement.constraints` references a node label/host that no longer exists, or the node is down |
+| `starting container failed: ...`, `exec format error` | architecture mismatch (e.g. an amd64 image on an arm64 host) |
+| `invalid mount config`, `bind source path does not exist`, `permission denied` | volume problem; swarm named volumes are **node-local**, so a task rescheduled to another node gets an empty one |
+| `network ... not found` (external network missing) | the overlay network referenced with `networks.default.external: true` does not exist in the target cluster |
+| `port is already allocated` | only with `update_config.order: start-first` and a published host port (the default `stop-first` does not hit this) |
+| container `state=exited exit=1` (or `exit=137`) | the application failed to start (config/dependency/migration) or was OOM-killed — read the container logs above |
+| a task replaced repeatedly for being `unhealthy` | the healthcheck command does not exist in the image (busybox `wget`, not `curl`), or `start_period` is too short |
+
+Start with `likely failure cause` and the "logs of container ..." block; roll back with
+`docker service update --rollback <stack>_<service>`; to keep failed rollouts from
+stopping in `paused`, set `deploy.update_config.failure_action: rollback` in the
+ServiceConfig.
+
 ## Troubleshooting
 
 - **`command not found: docker compose`** — the remote host is missing compose v2;
@@ -393,6 +470,8 @@ instead of any of these commands.
 - **`kubectl: unable to load kubeconfig`** — the remote host has no valid kubeconfig;
   set the step's `kubeconfig` to the correct path on the remote.
 - **`docker-swarm: startup timeout`** — the stack did not converge within `timeout`;
-  check the image tag / registry auth on the swarm nodes.
+  check the image tag / registry auth on the swarm nodes. The timeout already printed
+  the diagnostics (replica counts, each task's `ERROR`, container logs) — start from the
+  `docker-swarm: ---- failure diagnostics` block in the log.
 - **Relative paths** — relative bind mounts and build contexts in `config` are resolved
   on the **remote** host, so make sure the referenced paths exist there.

@@ -1,6 +1,12 @@
 package step
 
 import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -100,10 +106,48 @@ func TestBuildServiceCommandSwarm(t *testing.T) {
 		"RUNNING=${REPLICAS%%/*}",
 		"sleep 6",
 		"PIPELINE_SERVICE_EOF",
+		// failure diagnostics: the deploy path must not fail with a bare
+		// "exit status 1" — it collects and prints why the stack did not come up.
+		"if ! docker stack deploy --detach=false --prune --with-registry-auth -c",
+		"if ! docker stack deploy --prune --with-registry-auth -c",
+		"pipeline_swarm_failure_diagnostics() {",
+		"docker-swarm: ---- failure diagnostics (stack: $PIPELINE_STACK) ----",
+		"docker-swarm: ---- end of failure diagnostics ----",
+		"docker-swarm: likely failure cause:",
+		"docker service inspect \"$PIPELINE_SVC\" --format 'docker-swarm: {{json .UpdateStatus}}'",
+		"docker service ps --no-trunc \"$PIPELINE_SVC\"",
+		`docker ps -a --filter "label=com.docker.swarm.service.name=$PIPELINE_SVC"`,
+		`docker inspect --format 'docker-swarm: container {{.Id}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}'`,
+		"docker logs --tail 100 \"$PIPELINE_CID\"",
+		"docker service logs --tail 100 \"$PIPELINE_SVC\"",
+		"docker-swarm: recovery: fix the cause and re-deploy",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("swarm command missing %q\ncommand:\n%s", want, cmd)
 		}
+	}
+}
+
+// TestSwarmFailureDiagnosticsCalledAtEveryFailurePoint guards the diagnostics
+// being wired into *every* docker-swarm failure path: the `--detach=false`
+// deploy, the detached fallback deploy, and the readiness-poll timeout. A
+// missing call means a failure that prints only "startup timeout" again.
+func TestSwarmFailureDiagnosticsCalledAtEveryFailurePoint(t *testing.T) {
+	s := &Step{Service: &Service{
+		Type:    "docker-swarm",
+		Name:    "my-stack",
+		Config:  "services:\n  web:\n    image: nginx:alpine",
+		Timeout: 150,
+	}}
+
+	cmd, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	call := "pipeline_swarm_failure_diagnostics 'my-stack'"
+	if got := strings.Count(cmd, call); got != 3 {
+		t.Errorf("expected 3 diagnostics calls (detach deploy / fallback deploy / readiness timeout), got %d\ncommand:\n%s", got, cmd)
 	}
 }
 
@@ -413,3 +457,288 @@ func TestServiceCommand_RegistryLoginRedirectsDockerConfig(t *testing.T) {
 	}
 }
 
+// TestGeneratedServiceCommandsAreValidShell feeds the generated remote commands
+// to `sh -n`: the diagnostics add multi-line shell (function definition, loops,
+// command substitutions) and a quoting bug would otherwise only show up on a
+// production deploy host.
+func TestGeneratedServiceCommandsAreValidShell(t *testing.T) {
+	shell := shPath(t)
+
+	cases := []string{"docker-compose", "docker-swarm", "kubernetes"}
+	for _, typ := range cases {
+		t.Run(typ, func(t *testing.T) {
+			s := &Step{Service: &Service{
+				Type:    typ,
+				Name:    "my-task",
+				Config:  "services:\n  web:\n    image: nginx:alpine",
+				Timeout: 60,
+			}}
+
+			cmd, err := s.buildServiceCommand()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			c := exec.Command(shell, "-n")
+			c.Stdin = strings.NewReader(cmd)
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("generated %s command is not valid shell: %v\n%s\ncommand:\n%s", typ, err, out, cmd)
+			}
+		})
+	}
+}
+
+// TestSwarmDeployFailureDumpsDiagnostics runs the generated swarm command for
+// real against a stub `docker` that fails the deploy exactly like a paused
+// rollout ("service update paused: update paused due to failure or early
+// termination of task ..."). It asserts the observable behaviour that was
+// missing in production: the step exits non-zero *and* the deployment log
+// carries the task error and the container's own startup logs.
+func TestSwarmDeployFailureDumpsDiagnostics(t *testing.T) {
+	shell := shPath(t)
+
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.log")
+
+	// The stub is a plain /bin/sh script so no docker daemon is needed.
+	stub := `#!/bin/sh
+echo "$@" >> "$CALLS_FILE"
+case "$1" in
+  stack)
+    case "$2" in
+      deploy)
+        case "$3" in
+          --help)
+            echo "Usage:  docker stack deploy [OPTIONS] STACK"
+            echo "      --detach   Exit immediately instead of waiting"
+            exit 0
+            ;;
+        esac
+        echo "mw7w24xdi1d1bmw302tb5kjd9: service update paused: update paused due to failure or early termination of task wde1d192l6ssnqg9pemcziby4" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  service)
+    case "$2" in
+      ls)
+        # honour --format: the diagnostics list the stack with one call for the
+        # table and another one for the service names only.
+        case "$*" in
+          *'--format {{.Name}}'*) echo "my-stack_web" ;;
+          # docker applies the --format template, so the canned table output
+          # carries the template's literal prefix too.
+          *) echo "docker-swarm: service my-stack_web replicated 0/1 nginx:alpine" ;;
+        esac
+        ;;
+      inspect)
+        echo '{"State":"paused","Message":"update paused due to failure or early termination of task wde1d192l6ssnqg9pemcziby4"}'
+        ;;
+      ps)
+        echo "wde1d192l6ssnqg9pemcziby4  my-stack_web.1  nginx:alpine  node1  Shutdown  Failed 3 seconds ago  \"No such image: registry.example.com/app:build_1\""
+        ;;
+      logs)
+        echo "starting app ..."
+        echo "FATAL: missing DATABASE_URL" >&2
+        ;;
+    esac
+    ;;
+  ps)
+    echo "abc123456789"
+    ;;
+  inspect)
+    echo "docker-swarm: container abc123456789 state=exited exit=1 oom=false err="
+    ;;
+  logs)
+    echo "starting app ..."
+    echo "FATAL: missing DATABASE_URL" >&2
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("failed to write docker stub: %v", err)
+	}
+
+	s := &Step{Service: &Service{
+		Type:    "docker-swarm",
+		Name:    "my-stack",
+		Config:  "services:\n  web:\n    image: nginx:alpine",
+		Timeout: 60,
+	}}
+
+	script, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	c := exec.Command(shell, "-c", script)
+	c.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"CALLS_FILE="+callsFile,
+		"HOME="+dir,
+	)
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+
+	err = c.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected the deploy to fail with a non-zero exit, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if code := exitErr.ExitCode(); code != 1 {
+		t.Errorf("expected exit code 1, got %d", code)
+	}
+
+	log := stdout.String() + stderr.String()
+	for _, want := range []string{
+		"docker-swarm: ---- failure diagnostics (stack: my-stack) ----",
+		"docker-swarm: service my-stack_web replicated 0/1 nginx:alpine",
+		"docker-swarm: ---- service my-stack_web ----",
+		"docker-swarm: update status:",
+		"docker-swarm: containers of my-stack_web on this node:",
+		"docker-swarm: logs of container abc123456789 (tail 100):",
+		"starting app ...",
+		"FATAL: missing DATABASE_URL",
+		"docker-swarm: service logs (tail 100):",
+		"docker-swarm: likely failure cause:",
+		"No such image: registry.example.com/app:build_1",
+		"docker-swarm: ---- end of failure diagnostics ----",
+		"docker-swarm: recovery: fix the cause and re-deploy",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("deploy log missing %q\nlog:\n%s", want, log)
+		}
+	}
+
+	rawCalls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("failed to read stub call log: %v", err)
+	}
+	calls := string(rawCalls)
+	for _, want := range []string{
+		"stack deploy --detach=false --prune --with-registry-auth -c",
+		"service inspect my-stack_web --format",
+		"service ps --no-trunc my-stack_web",
+		"ps -a --filter label=com.docker.swarm.service.name=my-stack_web",
+		"inspect --format",
+		"logs --tail 100 abc123456789",
+		"service logs --tail 100 my-stack_web",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("stub was not called with %q\ncalls:\n%s", want, calls)
+		}
+	}
+
+	// Evidence must be collected *after* the failed deploy, never before it.
+	deployAt := strings.Index(calls, "stack deploy --detach=false")
+	diagnosticsAt := strings.Index(calls, "service inspect my-stack_web")
+	if deployAt < 0 || diagnosticsAt < 0 || diagnosticsAt < deployAt {
+		t.Errorf("diagnostics should run after the failed deploy (deployAt=%d, diagnosticsAt=%d)\ncalls:\n%s", deployAt, diagnosticsAt, calls)
+	}
+}
+
+// TestSwarmDeploySuccessStaysQuiet guards the other half: a successful deploy
+// must not print diagnostics (no noise, no extra docker calls).
+func TestSwarmDeploySuccessStaysQuiet(t *testing.T) {
+	shell := shPath(t)
+
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.log")
+
+	stub := `#!/bin/sh
+echo "$@" >> "$CALLS_FILE"
+case "$1" in
+  stack)
+    case "$2" in
+      deploy)
+        case "$3" in
+          --help)
+            echo "Usage:  docker stack deploy [OPTIONS] STACK"
+            echo "      --detach   Exit immediately instead of waiting"
+            exit 0
+            ;;
+        esac
+        echo "Creating service my-stack_web"
+        exit 0
+        ;;
+    esac
+    ;;
+  service)
+    case "$2" in
+      ls)
+        echo "my-stack_web replicated 1/1 nginx:alpine"
+        ;;
+      *)
+        echo "unexpected call: $@" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("failed to write docker stub: %v", err)
+	}
+
+	s := &Step{Service: &Service{
+		Type:    "docker-swarm",
+		Name:    "my-stack",
+		Config:  "services:\n  web:\n    image: nginx:alpine",
+		Timeout: 60,
+	}}
+
+	script, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	c := exec.Command(shell, "-c", script)
+	c.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"CALLS_FILE="+callsFile,
+		"HOME="+dir,
+	)
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+
+	if err := c.Run(); err != nil {
+		t.Fatalf("expected a successful deploy, got %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+
+	log := stdout.String() + stderr.String()
+	for _, unwanted := range []string{"failure diagnostics", "likely failure cause", "recovery:"} {
+		if strings.Contains(log, unwanted) {
+			t.Errorf("successful deploy should not print %q\nlog:\n%s", unwanted, log)
+		}
+	}
+
+	rawCalls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("failed to read stub call log: %v", err)
+	}
+	calls := string(rawCalls)
+	for _, unwanted := range []string{"service inspect", "service ps", "ps -a", "service logs", "logs --tail"} {
+		if strings.Contains(calls, unwanted) {
+			t.Errorf("successful deploy should not collect diagnostics (%q)\ncalls:\n%s", unwanted, calls)
+		}
+	}
+}
+
+// shPath returns a POSIX shell for the generated-command tests, skipping on
+// platforms without one (Windows).
+func shPath(t *testing.T) string {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("generated command tests need a POSIX shell")
+	}
+
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("sh not available: %s", err)
+	}
+
+	return shell
+}

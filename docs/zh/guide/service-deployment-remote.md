@@ -188,10 +188,17 @@ echo "$PIPELINE_SERVICE_REGISTRY_PASS" | docker login -u "$PIPELINE_SERVICE_REGI
 # `docker stack deploy --detach` 是 Docker Engine 26.0.0 才引入的，pipeline 用
 # `docker stack deploy --help` 探测，而不用硬编码版本号。
 if docker stack deploy --help 2>/dev/null | grep -q -- '--detach'; then
-  docker stack deploy --detach=false --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'
+  if ! docker stack deploy --detach=false --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'; then
+    pipeline_swarm_failure_diagnostics 'myapp_task_10000'   # 见「失败诊断（swarm）」
+    exit 1
+  fi
 else
-  docker stack deploy --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'
-  # 然后轮询 `docker service ls`，直到每个服务的 running >= desired，上限 180 秒
+  if ! docker stack deploy --prune --with-registry-auth -c "$PIPELINE_SERVICE_FILE" 'myapp_task_10000'; then
+    pipeline_swarm_failure_diagnostics 'myapp_task_10000'
+    exit 1
+  fi
+  # 然后轮询 `docker service ls`，直到每个服务的 running >= desired，上限 180 秒；
+  # 超时同样先采集诊断再失败。
 fi
 ```
 
@@ -202,6 +209,8 @@ fi
   `docker stack deploy --help` 探测）；较旧引擎则回退为分离式部署，由 pipeline 轮询副本收敛。
 - 就绪检查按 stack label `com.docker.stack.namespace=<name>` 轮询；超时则步骤失败并提示
   `docker-swarm: startup timeout`。
+- **失败时会自动采集诊断**（服务/任务/容器状态与容器日志、`UpdateStatus`），
+  再以非 0 退出 —— 日志里直接能看到根因，不用登主机，见下文「失败诊断（swarm）」。
 
 > **引擎无关**：把 engine 一行改成 `engine: idp://user:pass@10.0.0.5:8838` 即可在 idp agent
 > 主机上部署同一 stack。
@@ -340,6 +349,65 @@ stages:
 | `docker-swarm` | `docker stack deploy --prune --with-registry-auth -c <file> <name>`（仅当 docker CLI 支持时才加 `--detach=false`，Docker ≥ 26.0） | `--detach=false` 由 CLI 等待收敛；旧版回退为轮询 `docker service ls` 副本收敛 |
 | `kubernetes` | `kubectl apply -f <file>`（可选 `export KUBECONFIG=<path>`） | `kubectl wait --for=condition=Available deployment --all` |
 
+> `docker-swarm` 失败时（`docker stack deploy` 返回非 0，或副本收敛超时）会**先打印诊断再退出**，
+> 见下一节。
+
+## 失败诊断（swarm）
+
+swarm 部署失败时，步骤会**先自动采集诊断，再以非 0 退出**，所以部署日志里直接能看到原因，
+不用登主机再猜。采集内容：
+
+1. stack 里的服务与副本数（`docker service ls`）；
+2. 每个服务的 `UpdateStatus` —— daemon 侧的 `paused / failed` 原因（含 task id）；
+3. `docker service ps --no-trunc` —— 任务与**失败历史**（被替换掉的 task 以缩进行显示，
+   `ERROR` 列通常就是根因）；
+4. 本节点上该服务的容器：`state / exit / oom / State.Error` +
+   **容器自己的 stdout+stderr（`docker logs --tail 100`）** —— 应用在启动过程中挂掉，
+   报错就打在这里；
+5. `docker service logs --tail 100` —— 还能覆盖被调度到其他节点的 task；
+6. 一行 `likely failure cause: ...` 摘要。
+
+所有诊断命令都是 best-effort（`|| true`），采集本身绝不会改变失败结果。示例（容器启动时连不上数据库）：
+
+```text
+docker-swarm: deploy failed, collecting failure diagnostics ...
+docker-swarm: ---- failure diagnostics (stack: myapp_task_10000) ----
+docker-swarm: service myapp_task_10000_web replicated 0/1 nginx:alpine
+docker-swarm: ---- service myapp_task_10000_web ----
+docker-swarm: update status:
+docker-swarm: {"State":"paused","Message":"update paused due to failure or early termination of task wde1d192l6ssnqg9pemcziby4"}
+docker-swarm: tasks (failed history included):
+ID                         NAME                     ... DESIRED STATE  CURRENT STATE        ERROR
+wde1d192l6ssnqg9pemcziby4  myapp_task_10000_web.1   ... Shutdown       Failed 3 seconds ago "task: non-zero exit (1)"
+docker-swarm: containers of myapp_task_10000_web on this node:
+docker-swarm: container 3f2a1b... state=exited exit=1 oom=false err=
+docker-swarm: logs of container 3f2a1b... (tail 100):
+myapp: connecting to postgres://db:5432 ...
+myapp: FATAL: password authentication failed for user "app"
+docker-swarm: service logs (tail 100):
+myapp_task_10000_web.1.wde1d192l... | myapp: FATAL: password authentication failed for user "app"
+docker-swarm: likely failure cause: task: non-zero exit (1)
+docker-swarm: ---- end of failure diagnostics ----
+docker-swarm: recovery: fix the cause and re-deploy, or roll back with 'docker service update --rollback <stack>_<service>'
+```
+
+`ERROR` 列 / 现象 → 原因对照：
+
+| `ERROR` 列 / 现象 | 常见原因 |
+|-------------------|----------|
+| `No such image: <repo>:<tag>`、`pull access denied`、`unauthorized: authentication required` | 镜像名与构建产物不一致，或 swarm 节点拉不到私有仓库（`image_registry*` / `--with-registry-auth` 带的凭据不对） |
+| `no suitable node (scheduling constraints not satisfied ...)` | `deploy.placement.constraints` 指向的节点标签/主机不存在，或节点离线 |
+| `starting container failed: ...`、`exec format error` | 架构不匹配（例如在 arm64 主机上跑 amd64 镜像） |
+| `invalid mount config`、`bind source path does not exist`、`permission denied` | 卷问题；swarm 的 named volume 是**节点本地**的，任务被调度到别的节点就是空卷 |
+| `network ... not found`（external network 不存在） | ServiceConfig 里 `networks.default.external: true` 的 overlay 网络在目标集群里没有 |
+| `port is already allocated` | 只有 `update_config.order: start-first` 且发布 host 端口时才会（默认 stop-first 不会） |
+| 容器 `state=exited exit=1`（或 `exit=137`） | 应用自身启动失败（配置/依赖/迁移）或 OOM —— 看上面的容器日志段 |
+| task 反复 `unhealthy` 后被替换 | healthcheck 命令在镜像里不存在（busybox 用 `wget`，不是 `curl`），或 `start_period` 太短 |
+
+排查顺序：先看 `likely failure cause` 与「logs of container ...」段；要回滚用
+`docker service update --rollback <stack>_<service>`；不想让发布停在 `paused`，在 ServiceConfig 里写
+`deploy.update_config.failure_action: rollback`。
+
 ## 故障排查
 
 - **`command not found: docker compose`** —— 远端缺 compose v2；安装 `docker compose` 或升级
@@ -369,6 +437,7 @@ stages:
 - **`kubectl: unable to load kubeconfig`** —— 远端主机没有有效 kubeconfig；把步骤的
   `kubeconfig` 指到远端正确路径。
 - **`docker-swarm: startup timeout`** —— stack 未在 `timeout` 内收敛；检查 swarm 节点上的
-  镜像 tag / 仓库认证。
+  镜像 tag / 仓库认证。超时时步骤已经打印了诊断（服务副本数、task 的 `ERROR`、
+  容器日志），先看日志里的 `docker-swarm: ---- failure diagnostics` 段。
 - **相对路径** —— `config` 里的相对 bind mount 与 build context 会在**远端**主机解析，
   请确保路径在那里存在。

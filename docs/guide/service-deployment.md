@@ -96,6 +96,9 @@ The engine waits for the service to become ready and collects diagnostics on fai
   (running tasks >= desired replicas); on failure collects service and failed-task logs.
   (On a docker engine ≥ 26.0 the stack deploy SDK uses `--detach=false` so the CLI
   itself waits for convergence; older engines fall back to this poll.)
+  On a **remote engine** the deploy runs as a generated command instead, and a failure
+  dumps the same evidence into the pipeline log: services, `UpdateStatus`, task `ERROR`
+  column, the containers' own logs, and a `likely failure cause:` line.
 - **kubernetes**: polls Deployment `readyReplicas`; on failure collects pods and events.
 
 ## Private Registry Authentication
@@ -148,7 +151,12 @@ Behavior differences on a remote engine:
 - **Readiness is best-effort**: `docker compose up -d --wait`, a swarm `--detach=false`
   deploy (only when the remote docker CLI supports it, Docker ≥ 26.0) or a swarm
   replica poll, and `kubectl wait --for=condition=Available deployment --all`.
-  Failures surface as the step failing (no rich SDK diagnostics).
+- **Swarm failures are self-diagnosing**: when `docker stack deploy` fails (e.g. the
+  rollout pauses because a task failed) or the replica poll times out, the generated
+  command dumps the stack's services, each service's `UpdateStatus`, the task history
+  (with the `ERROR` column), the containers' own logs (`docker logs --tail 100`), the
+  service logs, and a `likely failure cause:` line — then exits non-zero. Compose and
+  Kubernetes remote deploys still surface the failure without extra diagnostics.
 - **Registry auth**: `image_registry*` are forwarded to the remote via env vars
   and used with `docker login --password-stdin`, so credentials are never
   embedded in the command or log line.
