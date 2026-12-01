@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	stdstrings "strings"
 	"time"
 
 	"github.com/go-idp/pipeline/event"
@@ -159,6 +160,19 @@ func (s *Step) Run(ctx context.Context, opts ...RunOption) error {
 		}
 	}
 
+	// The ssh engine runs the command inside a plain shell session. sshd only
+	// accepts the environment variables listed in `AcceptEnv` (usually LANG/LC_*)
+	// and go-zoox/command ignores `Setenv` errors, so a step environment never
+	// reaches the remote side over ssh. Export the variables in a script and feed
+	// it through stdin (`<shell> -s`) instead: it also keeps the values (registry
+	// credentials) out of the remote argv. The other engines (host/docker/idp)
+	// carry the environment inside their own protocol and need no workaround.
+	sshScript := ""
+	if sshEnvScriptNeeded(ccfg.Engine, s.Environment) {
+		sshScript = buildSSHEnvScript(s.Environment, ccfg.Command)
+		ccfg.Command = sshScriptCommand(ccfg.Shell)
+	}
+
 	cmd, err := command.New(ccfg)
 	if err != nil {
 		return fmt.Errorf("failed to create command: %s", err)
@@ -170,6 +184,12 @@ func (s *Step) Run(ctx context.Context, opts ...RunOption) error {
 
 	if err := cmd.SetStderr(s.stderr); err != nil {
 		return fmt.Errorf("failed to set stderr: %s", err)
+	}
+
+	if sshScript != "" {
+		if err := cmd.SetStdin(stdstrings.NewReader(sshScript)); err != nil {
+			return fmt.Errorf("failed to set stdin: %s", err)
+		}
 	}
 
 	if err := cmd.Run(); err != nil {
