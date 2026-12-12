@@ -2,7 +2,9 @@ package commands
 
 import (
 	"context"
+	"net/url"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/go-zoox/core-utils/fmt"
@@ -16,6 +18,22 @@ import (
 	"github.com/go-zoox/cli"
 	"github.com/go-zoox/fs/type/yaml"
 )
+
+// maskURLUserinfo 只掩码 URL 里的 userinfo（可能携带密码），保留 host/path 便于排障。
+func maskURLUserinfo(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User == nil {
+		return rawURL
+	}
+
+	userinfo := u.User.String()
+	if userinfo == "" || !strings.Contains(rawURL, userinfo) {
+		return rawURL
+	}
+
+	// 不用 u.Redacted()/url.UserPassword，避免把掩码字符转义成 %2A，日志里不好读。
+	return strings.Replace(rawURL, userinfo, u.User.Username()+":***", 1)
+}
 
 func RegisterRun(app *cli.MultipleProgram) {
 	app.Register("run", &cli.Command{
@@ -88,7 +106,7 @@ func RegisterRun(app *cli.MultipleProgram) {
 				if !debug.IsDebugMode() {
 					defer fs.RemoveFile(config)
 				} else {
-					logger.Infof("load config from %s to %s", url, config)
+					logger.Infof("load config from %s to %s", maskURLUserinfo(url), config)
 				}
 			}
 
@@ -132,7 +150,20 @@ func RegisterRun(app *cli.MultipleProgram) {
 			}
 
 			if debug.IsDebugMode() {
-				fmt.PrintJSON(p)
+				// 不能把整份 pipeline（含 environment 值、step.engine / registry 密码）
+				// 直接打到日志里；debug 模式也只输出结构摘要与 key 名。
+				envKeys := make([]string, 0, len(p.Environment))
+				for key := range p.Environment {
+					envKeys = append(envKeys, key)
+				}
+				sort.Strings(envKeys)
+
+				logger.Debugf(
+					"pipeline loaded: name=%q stages=%d environment_keys=%v",
+					p.Name,
+					len(p.Stages),
+					envKeys,
+				)
 			}
 
 			return p.Run(context.Background())

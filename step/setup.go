@@ -204,7 +204,7 @@ func (s *Step) Setup(id string, opts ...*Step) error {
 				return fmt.Errorf("failed to build service command: %s", err)
 			}
 			s.Command = cmd
-			s.logger.Infof("[workflow][service] use command route (engine: %s, type: %s) in step(%s)", s.Engine, s.Service.Type, s.Name)
+			s.logger.Infof("[workflow][service] use command route (engine: %s, type: %s) in step(%s)", redactEngine(s.Engine), s.Service.Type, s.Name)
 		}
 	}
 

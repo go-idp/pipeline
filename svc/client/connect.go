@@ -25,7 +25,7 @@ func (c *client) Connect() error {
 		u.Path = c.cfg.Path
 	}
 
-	logger.Debugf("connecting to %s", u.String())
+	logger.Debugf("connecting to %s", u.Redacted())
 
 	if u.User != nil {
 		c.cfg.Username = u.User.Username()

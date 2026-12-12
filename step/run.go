@@ -155,7 +155,7 @@ func (s *Step) Run(ctx context.Context, opts ...RunOption) error {
 				ccfg.Server = fmt.Sprintf("wss://%s", agentX.Host)
 				ccfg.Engine = "idp"
 			default:
-				return fmt.Errorf("unsupported engine: %s (uri: %s)", ccfg.Engine, s.Engine)
+				return fmt.Errorf("unsupported engine: %s (uri: %s)", ccfg.Engine, redactEngine(s.Engine))
 			}
 		}
 	}
