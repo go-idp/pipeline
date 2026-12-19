@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -59,7 +59,13 @@ func (s *Step) runServiceKubernetes(ctx context.Context) error {
 	}
 
 	if err := s.waitK8sReady(ctx, kubeClient, applied); err != nil {
-		s.collectK8sDiagnostics(ctx, kubeClient, namespace)
+		namespaces := appliedDeploymentNamespaces(applied)
+		if len(namespaces) == 0 {
+			namespaces = []string{namespace}
+		}
+		for _, namespace := range namespaces {
+			s.collectK8sDiagnostics(ctx, kubeClient, namespace)
+		}
 		return err
 	}
 
@@ -108,7 +114,27 @@ func (s *Step) k8sApply(ctx context.Context, dynClient dynamic.Interface, mapper
 		return nil, err
 	}
 
+	var (
+		secretName       string
+		dockerConfigJSON []byte
+	)
+	if k8sRegistryAuthConfigured(s.Service) {
+		secretName = k8sImagePullSecretName(s.Service.ImageRegistry)
+		dockerConfigJSON, err = k8sDockerConfigJSON(
+			s.Service.ImageRegistry,
+			s.Service.ImageRegistryUsername,
+			s.Service.ImageRegistryPassword,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build image pull secret: %s", err)
+		}
+		if err := k8sInjectImagePullSecrets(objects, namespace, secretName); err != nil {
+			return nil, fmt.Errorf("failed to inject imagePullSecrets: %s", err)
+		}
+	}
+
 	var applied []appliedResource
+	secretsApplied := map[string]bool{}
 
 	for _, u := range objects {
 		gvk := u.GroupVersionKind()
@@ -122,6 +148,13 @@ func (s *Step) k8sApply(ctx context.Context, dynClient dynamic.Interface, mapper
 		// cluster-scoped resources (Namespace, ClusterRole, CRD, ...) must stay empty
 		if ns == "" && mapping.Scope.Name() == meta.RESTScopeNameNamespace {
 			ns = namespace
+		}
+
+		if secretName != "" && gvk.Kind == "Deployment" && gvk.Group == "apps" && !secretsApplied[ns] {
+			if err := s.applyK8sRegistrySecret(ctx, dynClient, ns, secretName, dockerConfigJSON); err != nil {
+				return nil, err
+			}
+			secretsApplied[ns] = true
 		}
 
 		data, err := json.Marshal(u.Object)
@@ -152,6 +185,24 @@ func (s *Step) k8sApply(ctx context.Context, dynClient dynamic.Interface, mapper
 	}
 
 	return applied, nil
+}
+
+// appliedDeploymentNamespaces returns the namespaces of applied Deployments so
+// failure diagnostics look at the namespaces actually used by this step.
+func appliedDeploymentNamespaces(applied []appliedResource) []string {
+	seen := map[string]struct{}{}
+	var namespaces []string
+	for _, resource := range applied {
+		if resource.kind != "Deployment" || resource.gvr.Group != "apps" {
+			continue
+		}
+		if _, ok := seen[resource.namespace]; ok {
+			continue
+		}
+		seen[resource.namespace] = struct{}{}
+		namespaces = append(namespaces, resource.namespace)
+	}
+	return namespaces
 }
 
 // decodeK8sManifests parses a multi-document k8s manifest into unstructured

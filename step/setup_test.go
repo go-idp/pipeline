@@ -2,6 +2,7 @@ package step
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -63,10 +64,10 @@ func TestStepSetup_PluginSettingsEnvInjection(t *testing.T) {
 			"ENV": "x",
 		},
 		Plugin: &Plugin{
-			Image:       "plugin:image",
-			Settings:    map[string]string{"key": "value", "from_env": "${ENV}"},
-			inheritEnv:  true,
-			Entrypoint:  "",
+			Image:                 "plugin:image",
+			Settings:              map[string]string{"key": "value", "from_env": "${ENV}"},
+			inheritEnv:            true,
+			Entrypoint:            "",
 			ImageRegistry:         "reg",
 			ImageRegistryUsername: "u",
 			ImageRegistryPassword: "p",
@@ -100,3 +101,122 @@ func TestStepSetup_PluginSettingsEnvInjection(t *testing.T) {
 	}
 }
 
+func TestStepSetup_K8sConfigExpandsVariables(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ${EUNOMIA_BUILD_ARTIFACTS_0}
+          env:
+            - name: APP_ENV
+              value: ${APP_ENV}
+            - name: UNKNOWN
+              value: ${UNKNOWN_VAR}
+`
+	s := &Step{
+		Name: "deploy",
+		Service: &Service{
+			Type:    "k8s",
+			Name:    "deploy",
+			Config:  manifest,
+			Timeout: 60,
+		},
+		Environment: map[string]string{
+			"EUNOMIA_BUILD_ARTIFACTS_0": "registry.example.com/app:build_1_2",
+			"APP_ENV":                   "staging",
+		},
+	}
+
+	if err := s.Setup("sid"); err != nil {
+		t.Fatalf("Setup() error: %v", err)
+	}
+
+	for _, want := range []string{
+		"image: registry.example.com/app:build_1_2",
+		"value: staging",
+		"value: ${UNKNOWN_VAR}",
+	} {
+		if !strings.Contains(s.Service.Config, want) {
+			t.Errorf("expanded manifest missing %q\nmanifest:\n%s", want, s.Service.Config)
+		}
+	}
+	if strings.Contains(s.Service.Config, "${EUNOMIA_BUILD_ARTIFACTS_0}") {
+		t.Errorf("defined variable was not expanded:\n%s", s.Service.Config)
+	}
+}
+
+func TestStepSetup_K8sCommandUsesExpandedManifest(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ${EUNOMIA_BUILD_ARTIFACTS_0}
+`
+	s := &Step{
+		Name:   "deploy",
+		Engine: "ssh://user:pass@10.0.0.2:22",
+		Service: &Service{
+			Type:    "kubernetes",
+			Name:    "deploy",
+			Config:  manifest,
+			Timeout: 60,
+		},
+		Environment: map[string]string{
+			"EUNOMIA_BUILD_ARTIFACTS_0": "registry.example.com/app:build_1_2",
+		},
+	}
+
+	if err := s.Setup("sid"); err != nil {
+		t.Fatalf("Setup() error: %v", err)
+	}
+	if !strings.Contains(s.Command, "image: registry.example.com/app:build_1_2") {
+		t.Errorf("remote kube command does not contain the expanded manifest:\n%s", s.Command)
+	}
+	if strings.Contains(s.Command, "${EUNOMIA_BUILD_ARTIFACTS_0}") {
+		t.Errorf("remote kube command still contains an unexpanded variable:\n%s", s.Command)
+	}
+}
+
+func TestStepSetup_ComposeConfigIsNotExpandedBySetup(t *testing.T) {
+	config := "services:\n  web:\n    image: ${IMG}\n"
+	s := &Step{
+		Name: "deploy",
+		Service: &Service{
+			Type:    "docker-compose",
+			Name:    "stack-x",
+			Config:  config,
+			Timeout: 60,
+		},
+		Environment: map[string]string{"IMG": "nginx:alpine"},
+	}
+
+	if err := s.Setup("sid"); err != nil {
+		t.Fatalf("Setup() error: %v", err)
+	}
+	if s.Service.Config != config {
+		t.Errorf("compose config should be interpolated by compose, not Setup:\ngot:\n%s\nwant:\n%s", s.Service.Config, config)
+	}
+}

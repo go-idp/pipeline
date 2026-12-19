@@ -25,6 +25,10 @@ type Service struct {
 	// Config is the raw definition:
 	//   - docker-compose / docker-swarm: docker-compose.yaml content
 	//   - kubernetes:                    k8s manifest YAML (multi-doc supported)
+	//
+	// For kubernetes, ${VAR} references are expanded from the step environment
+	// during Setup because kubectl does not interpolate the manifest itself.
+	// docker-compose / docker-swarm are interpolated by their CLIs/SDKs instead.
 	Config string `json:"config" yaml:"config"`
 
 	// Timeout is the startup readiness wait in seconds, default: 120.
@@ -40,8 +44,9 @@ type Service struct {
 	// ImageRegistryPassword is the registry password.
 	ImageRegistryPassword string `json:"image_registry_password" yaml:"image_registry_password"`
 
-	// Namespace is the kubernetes namespace used for apply and readiness
-	// checks. Optional, default: "default".
+	// Namespace is the kubernetes namespace used for apply and readiness checks
+	// when manifest objects do not declare their own. Optional: falls back to the
+	// kubeconfig context namespace (or "default" when none is set).
 	Namespace string `json:"namespace" yaml:"namespace"`
 
 	// Kubeconfig is the kubeconfig path for kubernetes.

@@ -3,6 +3,7 @@ package step
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -193,8 +194,24 @@ func TestSwarmDeployDetachProbe(t *testing.T) {
 
 func TestBuildServiceCommandKube(t *testing.T) {
 	s := &Step{Service: &Service{
-		Type:       "kubernetes",
-		Config:     "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web",
+		Type: "kubernetes",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+`,
 		Namespace:  "demo",
 		Kubeconfig: "/tmp/kubeconfig",
 		Timeout:    90,
@@ -207,14 +224,22 @@ func TestBuildServiceCommandKube(t *testing.T) {
 
 	for _, want := range []string{
 		`export KUBECONFIG="/tmp/kubeconfig"`,
-		"kubectl apply -f",
-		"-n 'demo'",
-		"--for=condition=Available deployment --all",
-		"--timeout=90s",
+		`kubectl -n 'demo' apply -f "$PIPELINE_SERVICE_FILE"`,
+		`pipeline_kube_wait 'demo' 'web'`,
+		`PIPELINE_KUBE_DEADLINE=$(( $(date +%s) + 90 ))`,
+		`rollout status "deployment/$_name"`,
 		"PIPELINE_SERVICE_EOF",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("kube command missing %q\ncommand:\n%s", want, cmd)
+		}
+	}
+	for _, unwanted := range []string{
+		"deployment --all",
+		"-n 'default'",
+	} {
+		if strings.Contains(cmd, unwanted) {
+			t.Errorf("kube command should not contain %q\ncommand:\n%s", unwanted, cmd)
 		}
 	}
 }
@@ -390,10 +415,26 @@ func TestServiceCommand_DockerHostDiscovery(t *testing.T) {
 	}
 }
 
-func TestBuildServiceCommandDefaultNamespace(t *testing.T) {
+func TestBuildServiceCommandKubeUsesContextNamespaceWhenUnset(t *testing.T) {
 	s := &Step{Service: &Service{
-		Type:    "k8s",
-		Config:  "apiVersion: v1\nkind: Service\nmetadata:\n  name: web",
+		Type: "k8s",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+`,
 		Timeout: 60,
 	}}
 
@@ -402,8 +443,190 @@ func TestBuildServiceCommandDefaultNamespace(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !strings.Contains(cmd, "-n 'default'") {
-		t.Errorf("expected default namespace in command:\n%s", cmd)
+	if strings.Contains(cmd, "-n 'default'") {
+		t.Errorf("command must not hard-code the default namespace:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, `kubectl apply -f "$PIPELINE_SERVICE_FILE"`) {
+		t.Errorf("apply should use the kubeconfig context when no namespace is set:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, `pipeline_kube_wait '' 'web'`) {
+		t.Errorf("readiness should also use the kubeconfig context:\n%s", cmd)
+	}
+}
+
+func TestBuildServiceCommandKubeReadinessPerManifestNamespace(t *testing.T) {
+	s := &Step{Service: &Service{
+		Type: "kubernetes",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: idp-k8s-test
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: nginx:alpine
+`,
+		Timeout: 45,
+	}}
+
+	cmd, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		`pipeline_kube_wait 'idp-k8s-test' 'web'`,
+		`pipeline_kube_wait '' 'worker'`,
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("kube command missing %q\ncommand:\n%s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "deployment --all") {
+		t.Errorf("command should not wait for all deployments:\n%s", cmd)
+	}
+}
+
+func TestBuildServiceCommandKubeSkipsReadinessWithoutDeployment(t *testing.T) {
+	s := &Step{Service: &Service{
+		Type: "k8s",
+		Config: `apiVersion: v1
+kind: Service
+metadata:
+  name: web`,
+		Namespace: "demo",
+		Timeout:   60,
+	}}
+
+	cmd, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(cmd, `kubectl -n 'demo' apply -f "$PIPELINE_SERVICE_FILE"`) {
+		t.Errorf("apply should use the configured namespace:\n%s", cmd)
+	}
+	for _, unwanted := range []string{"pipeline_kube_wait", "PIPELINE_KUBE_DEADLINE"} {
+		if strings.Contains(cmd, unwanted) {
+			t.Errorf("command without deployments should not contain %q:\n%s", unwanted, cmd)
+		}
+	}
+}
+
+func TestBuildServiceCommandKubeRegistryAuth(t *testing.T) {
+	s := &Step{Service: &Service{
+		Type: "kubernetes",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: registry.example.com/app:build_1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: worker
+          image: registry.example.com/app:build_1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: other
+  namespace: demo2
+spec:
+  template:
+    spec:
+      containers:
+        - name: other
+          image: registry.example.com/app:build_1
+`,
+		Timeout:               60,
+		ImageRegistry:         "https://registry.example.com/",
+		ImageRegistryUsername: "deploy",
+		ImageRegistryPassword: "s3cretPass",
+	}}
+
+	cmd, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	secret := k8sImagePullSecretName(s.Service.ImageRegistry)
+	patchPayload := fmt.Sprintf(`{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"%s"}]}}}}`, secret)
+	for _, want := range []string{
+		fmt.Sprintf(`kubectl -n 'demo' create secret docker-registry '%s' --docker-server='registry.example.com'`, secret),
+		`--docker-username="$PIPELINE_SERVICE_REGISTRY_USER"`,
+		`--docker-password="$PIPELINE_SERVICE_REGISTRY_PASS"`,
+		`--dry-run=client -o yaml | kubectl -n 'demo' apply -f -`,
+		fmt.Sprintf(`kubectl -n 'demo' patch deployment 'web' --type=strategic -p '%s'`, patchPayload),
+		fmt.Sprintf(`kubectl -n 'demo' patch deployment 'worker' --type=strategic -p '%s'`, patchPayload),
+		fmt.Sprintf(`kubectl -n 'demo2' patch deployment 'other' --type=strategic -p '%s'`, patchPayload),
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("kube command missing %q\ncommand:\n%s", want, cmd)
+		}
+	}
+	if got := strings.Count(cmd, "create secret docker-registry"); got != 2 {
+		t.Errorf("expected one secret create per namespace (2), got %d\ncommand:\n%s", got, cmd)
+	}
+	if got := strings.Count(cmd, secret); got != 5 {
+		t.Errorf("expected the generated secret name in 2 create + 3 patch commands, got %d occurrences", got)
+	}
+	if strings.Contains(cmd, "s3cretPass") {
+		t.Errorf("registry password leaked into the generated command:\n%s", cmd)
+	}
+}
+
+func TestBuildServiceCommandKubeRegistryAuthNotConfigured(t *testing.T) {
+	s := &Step{Service: &Service{
+		Type: "kubernetes",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+`,
+		Timeout:               60,
+		ImageRegistry:         "registry.example.com",
+		ImageRegistryUsername: "deploy",
+	}}
+
+	cmd, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, unwanted := range []string{"create secret docker-registry", "patch deployment", "PIPELINE_SERVICE_REGISTRY_USER"} {
+		if strings.Contains(cmd, unwanted) {
+			t.Errorf("command without complete registry credentials should not contain %q:\n%s", unwanted, cmd)
+		}
 	}
 }
 
@@ -467,11 +690,38 @@ func TestGeneratedServiceCommandsAreValidShell(t *testing.T) {
 	cases := []string{"docker-compose", "docker-swarm", "kubernetes"}
 	for _, typ := range cases {
 		t.Run(typ, func(t *testing.T) {
+			config := "services:\n  web:\n    image: nginx:alpine"
+			if typ == "kubernetes" {
+				config = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+`
+			}
 			s := &Step{Service: &Service{
 				Type:    typ,
 				Name:    "my-task",
-				Config:  "services:\n  web:\n    image: nginx:alpine",
+				Config:  config,
 				Timeout: 60,
+				// The kubernetes path also generates secret + patch + wait
+				// commands; compose/swarm ignore these registry fields for
+				// their own command generation paths.
+				ImageRegistry:         "registry.example.com",
+				ImageRegistryUsername: "deploy",
+				ImageRegistryPassword: "secret",
 			}}
 
 			cmd, err := s.buildServiceCommand()
@@ -485,6 +735,163 @@ func TestGeneratedServiceCommandsAreValidShell(t *testing.T) {
 				t.Fatalf("generated %s command is not valid shell: %v\n%s\ncommand:\n%s", typ, err, out, cmd)
 			}
 		})
+	}
+}
+
+func TestKubeCommandRuntime(t *testing.T) {
+	shell := shPath(t)
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "kubectl.calls")
+	stub := `#!/bin/sh
+printf '%s\n' "$*" >> "$KUBECTL_CALLS_FILE"
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("failed to write kubectl stub: %v", err)
+	}
+
+	s := &Step{
+		Name:   "deploy",
+		Engine: "ssh://user:pass@10.0.0.2:22",
+		Service: &Service{
+			Type: "kubernetes",
+			Name: "deploy",
+			Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: registry.example.com/app:1
+`,
+			Timeout:               60,
+			ImageRegistry:         "registry.example.com",
+			ImageRegistryUsername: "deploy",
+			ImageRegistryPassword: "s3cretPass",
+		},
+	}
+	if err := s.Setup("sid"); err != nil {
+		t.Fatalf("Setup() error: %v", err)
+	}
+	if s.Command == "" {
+		t.Fatal("expected a generated kubernetes command")
+	}
+	if strings.Contains(s.Command, "s3cretPass") {
+		t.Errorf("registry password leaked into the generated command")
+	}
+
+	c := exec.Command(shell, "-c", s.Command)
+	c.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"KUBECTL_CALLS_FILE="+callsFile,
+		"HOME="+dir,
+	)
+	for key, value := range s.Environment {
+		c.Env = append(c.Env, key+"="+value)
+	}
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+	if err := c.Run(); err != nil {
+		t.Fatalf("kube command failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "kubernetes: deployments ready") {
+		t.Errorf("expected readiness success log, got:\n%s", stdout.String())
+	}
+
+	rawCalls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("failed to read kubectl stub call log: %v", err)
+	}
+	calls := string(rawCalls)
+	secret := k8sImagePullSecretName(s.Service.ImageRegistry)
+	for _, want := range []string{
+		"-n demo apply -f",
+		fmt.Sprintf("-n demo create secret docker-registry %s --docker-server=registry.example.com --docker-username=deploy --docker-password=s3cretPass --dry-run=client -o yaml", secret),
+		fmt.Sprintf(`-n demo patch deployment web --type=strategic -p {"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"%s"}]}}}}`, secret),
+		"-n demo rollout status deployment/web --timeout=",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("kubectl calls missing %q\ncalls:\n%s", want, calls)
+		}
+	}
+}
+
+func TestKubeCommandRuntimeFailureDiagnostics(t *testing.T) {
+	shell := shPath(t)
+	dir := t.TempDir()
+	stub := `#!/bin/sh
+case "$*" in
+  *"rollout status"*)
+    echo "error: timed out waiting for the condition" >&2
+    exit 1
+    ;;
+  *"get pods"*)
+    echo "pod/web-abc 0/1 ImagePullBackOff"
+    exit 0
+    ;;
+  *"get events"*)
+    echo "Warning FailedPull failed to pull image"
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("failed to write kubectl stub: %v", err)
+	}
+
+	s := &Step{Service: &Service{
+		Type: "kubernetes",
+		Name: "deploy",
+		Config: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:alpine
+`,
+		Timeout: 60,
+	}}
+	script, err := s.buildServiceCommand()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	c := exec.Command(shell, "-c", script)
+	c.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"HOME="+dir,
+	)
+	var stdout, stderr bytes.Buffer
+	c.Stdout, c.Stderr = &stdout, &stderr
+	err = c.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected failure, got err=%v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if got := exitErr.ExitCode(); got != 1 {
+		t.Errorf("expected exit code 1, got %d", got)
+	}
+	log := stdout.String() + stderr.String()
+	for _, want := range []string{
+		"kubernetes: deployment not ready: demo/web",
+		"kubernetes: pods in namespace demo (diagnostics):",
+		"pod/web-abc 0/1 ImagePullBackOff",
+		"kubernetes: recent events in namespace demo (diagnostics):",
+		"Warning FailedPull failed to pull image",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("failure log missing %q\nlog:\n%s", want, log)
+		}
 	}
 }
 

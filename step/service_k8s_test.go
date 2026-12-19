@@ -2,6 +2,9 @@ package step
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"reflect"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -206,5 +209,208 @@ data:
 	}
 	if opts.Force == nil || !*opts.Force {
 		t.Errorf("apply should be forced (server-side apply semantics)")
+	}
+}
+
+func TestK8sApply_RegistryPullSecretInjected(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  template:
+    spec:
+      imagePullSecrets:
+        - name: custom-secret
+      containers:
+        - name: web
+          image: registry.example.com/app:1
+`
+	s := &Step{Service: &Service{
+		Type:                  "kubernetes",
+		Config:                manifest,
+		ImageRegistry:         "https://registry.example.com/",
+		ImageRegistryUsername: "deploy",
+		ImageRegistryPassword: "s3cret",
+	}}
+
+	dynClient, actions := applyRecordingClient()
+	if _, err := s.k8sApply(context.Background(), dynClient, testK8sMapper(), "default"); err != nil {
+		t.Fatalf("k8sApply() error: %v", err)
+	}
+	if len(*actions) != 2 {
+		t.Fatalf("expected secret + deployment patches, got %d actions", len(*actions))
+	}
+	if (*actions)[0].GetResource().Resource != "secrets" {
+		t.Errorf("registry secret should be applied before the deployment, first action: %s", (*actions)[0].GetResource().Resource)
+	}
+
+	secretName := k8sImagePullSecretName(s.Service.ImageRegistry)
+	var secretAction, deploymentAction *ktesting.PatchActionImpl
+	for i := range *actions {
+		action := &(*actions)[i]
+		switch action.GetResource().Resource {
+		case "secrets":
+			secretAction = action
+		case "deployments":
+			deploymentAction = action
+		}
+	}
+	if secretAction == nil {
+		t.Fatalf("expected a secrets patch action")
+	}
+	if deploymentAction == nil {
+		t.Fatalf("expected a deployments patch action")
+	}
+	if secretAction.GetNamespace() != "demo" || secretAction.GetName() != secretName {
+		t.Errorf("secret target mismatch: got %s/%s, want demo/%s", secretAction.GetNamespace(), secretAction.GetName(), secretName)
+	}
+	if deploymentAction.GetNamespace() != "demo" || deploymentAction.GetName() != "web" {
+		t.Errorf("deployment target mismatch: got %s/%s", deploymentAction.GetNamespace(), deploymentAction.GetName())
+	}
+
+	secretObj, _, err := unstructured.UnstructuredJSONScheme.Decode(secretAction.GetPatch(), nil, nil)
+	if err != nil {
+		t.Fatalf("failed to decode secret patch: %v", err)
+	}
+	secret, ok := secretObj.(*unstructured.Unstructured)
+	if !ok {
+		t.Fatalf("secret patch is not an unstructured object")
+	}
+	if secret.GetKind() != "Secret" || secret.GetNamespace() != "demo" {
+		t.Errorf("secret metadata mismatch: kind=%q namespace=%q", secret.GetKind(), secret.GetNamespace())
+	}
+	if got, _ := secret.Object["type"].(string); got != "kubernetes.io/dockerconfigjson" {
+		t.Errorf("secret type mismatch: got %q", got)
+	}
+	encoded, found, err := unstructured.NestedString(secret.Object, "data", ".dockerconfigjson")
+	if err != nil || !found {
+		t.Fatalf("secret data missing .dockerconfigjson (found=%v, err=%v)", found, err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("invalid .dockerconfigjson base64: %v", err)
+	}
+	var config struct {
+		Auths map[string]struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Auth     string `json:"auth"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatalf("invalid .dockerconfigjson payload: %v", err)
+	}
+	entry, ok := config.Auths["registry.example.com"]
+	if !ok {
+		t.Fatalf("missing normalized registry auth entry, got keys: %+v", config.Auths)
+	}
+	if entry.Username != "deploy" || entry.Password != "s3cret" {
+		t.Errorf("registry credential mismatch: got %q/%q", entry.Username, entry.Password)
+	}
+	if entry.Auth != base64.StdEncoding.EncodeToString([]byte("deploy:s3cret")) {
+		t.Errorf("registry auth field mismatch: got %q", entry.Auth)
+	}
+
+	deploymentObj, _, err := unstructured.UnstructuredJSONScheme.Decode(deploymentAction.GetPatch(), nil, nil)
+	if err != nil {
+		t.Fatalf("failed to decode deployment patch: %v", err)
+	}
+	deployment, ok := deploymentObj.(*unstructured.Unstructured)
+	if !ok {
+		t.Fatalf("deployment patch is not an unstructured object")
+	}
+	items, found, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "imagePullSecrets")
+	if err != nil || !found {
+		t.Fatalf("deployment imagePullSecrets missing (found=%v, err=%v)", found, err)
+	}
+	var names []string
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := entry["name"].(string); name != "" {
+			names = append(names, name)
+		}
+	}
+	wantNames := []string{"custom-secret", secretName}
+	if !reflect.DeepEqual(names, wantNames) {
+		t.Errorf("imagePullSecrets mismatch: got %v, want %v", names, wantNames)
+	}
+}
+
+func TestK8sApply_NoRegistrySecretWithoutCompleteCredentials(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: registry.example.com/app:1
+`
+	s := &Step{Service: &Service{
+		Type:                  "kubernetes",
+		Config:                manifest,
+		ImageRegistry:         "registry.example.com",
+		ImageRegistryUsername: "deploy",
+	}}
+
+	dynClient, actions := applyRecordingClient()
+	if _, err := s.k8sApply(context.Background(), dynClient, testK8sMapper(), "default"); err != nil {
+		t.Fatalf("k8sApply() error: %v", err)
+	}
+	if len(*actions) != 1 {
+		t.Fatalf("expected only the deployment patch, got %d actions", len(*actions))
+	}
+	if (*actions)[0].GetResource().Resource != "deployments" {
+		t.Errorf("unexpected action for %s", (*actions)[0].GetResource().Resource)
+	}
+}
+
+func TestK8sInjectImagePullSecrets_PreservesExistingAndDeduplicates(t *testing.T) {
+	secretName := "eunomia-registry-test"
+	objects, err := decodeK8sManifests(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      imagePullSecrets:
+        - name: custom-secret
+        - name: ` + secretName + `
+      containers:
+        - name: web
+          image: nginx:alpine
+`)
+	if err != nil {
+		t.Fatalf("decodeK8sManifests() error: %v", err)
+	}
+	if err := k8sInjectImagePullSecrets(objects, "default", secretName); err != nil {
+		t.Fatalf("k8sInjectImagePullSecrets() error: %v", err)
+	}
+
+	items, found, err := unstructured.NestedSlice(objects[0].Object, "spec", "template", "spec", "imagePullSecrets")
+	if err != nil || !found {
+		t.Fatalf("imagePullSecrets missing after injection (found=%v, err=%v)", found, err)
+	}
+	var names []string
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := entry["name"].(string); name != "" {
+			names = append(names, name)
+		}
+	}
+	want := []string{"custom-secret", secretName}
+	if !reflect.DeepEqual(names, want) {
+		t.Errorf("imagePullSecrets mismatch: got %v, want %v", names, want)
 	}
 }

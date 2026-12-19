@@ -1,8 +1,10 @@
 package step
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -33,9 +35,10 @@ func engineScheme(engine string) string {
 }
 
 // buildServiceCommand generates the shell command that executes this service on
-// the remote engine host. `${VAR}` references in `config` are left intact and
-// interpolated by the remote `docker compose` / `docker stack` / `kubectl`
-// using the step environment (propagated through the engine session).
+// the remote engine host. For docker-compose / docker-swarm, `${VAR}` references
+// in `config` are left intact and interpolated by the remote CLI. Kubernetes
+// manifests are expanded from the step environment during Setup because kubectl
+// does not interpolate `${VAR}`.
 func (s *Step) buildServiceCommand() (string, error) {
 	switch s.Service.Type {
 	case ServiceTypeDockerCompose:
@@ -43,7 +46,7 @@ func (s *Step) buildServiceCommand() (string, error) {
 	case ServiceTypeDockerSwarm:
 		return s.buildSwarmCommand(), nil
 	case ServiceTypeKubernetes, "k8s":
-		return s.buildKubeCommand(), nil
+		return s.buildKubeCommand()
 	default:
 		return "", fmt.Errorf("unsupported service type %s", s.Service.Type)
 	}
@@ -64,7 +67,8 @@ const (
 )
 
 // writeServiceConfig returns a shell snippet that writes config verbatim to a
-// temp file via a quoted heredoc. The remote CLI performs interpolation.
+// temp file via a quoted heredoc. The local shell does not interpolate `${VAR}`:
+// compose/swarm CLIs do, while kubernetes manifests are expanded in Setup.
 func writeServiceConfig(config string) string {
 	return fmt.Sprintf(`cat > "$%s" <<'%s'
 %s
@@ -354,11 +358,12 @@ done`
 	).Replace(body)
 }
 
-func (s *Step) buildKubeCommand() string {
-	ns := s.Service.Namespace
-	if ns == "" {
-		ns = "default"
+func (s *Step) buildKubeCommand() (string, error) {
+	objects, err := decodeK8sManifests(s.Service.Config)
+	if err != nil {
+		return "", err
 	}
+	deployments := k8sDeploymentsFromObjects(objects, s.Service.Namespace)
 
 	parts := s.head()
 	parts = append(parts, writeServiceConfig(s.Service.Config))
@@ -366,17 +371,150 @@ func (s *Step) buildKubeCommand() string {
 		parts = append(parts, fmt.Sprintf(`export KUBECONFIG="%s"`, s.Service.Kubeconfig))
 	}
 	parts = append(parts, pathBootstrap("kubectl"))
-	parts = append(parts, `kubectl apply -f "$PIPELINE_SERVICE_FILE"`)
-	parts = append(parts, kubeReadiness(ns, s.Service.Timeout))
 
-	return strings.Join(parts, "\n")
+	namespace := strings.TrimSpace(s.Service.Namespace)
+	if namespace != "" {
+		parts = append(parts, fmt.Sprintf(`kubectl -n %s apply -f "$%s"`, shellSingleQuote(namespace), serviceConfigFile))
+	} else {
+		parts = append(parts, fmt.Sprintf(`kubectl apply -f "$%s"`, serviceConfigFile))
+	}
+
+	if k8sRegistryAuthConfigured(s.Service) {
+		secretName := k8sImagePullSecretName(s.Service.ImageRegistry)
+		registryHost := normalizeRegistryHost(s.Service.ImageRegistry)
+		for _, namespace := range kubeDeploymentNamespaces(deployments) {
+			parts = append(parts, kubeCreateRegistrySecretCommand(namespace, secretName, registryHost))
+		}
+		for _, deployment := range deployments {
+			parts = append(parts, kubePatchImagePullSecretCommand(deployment, secretName))
+		}
+	}
+
+	if readiness := kubeReadiness(deployments, s.Service.Timeout); readiness != "" {
+		parts = append(parts, readiness)
+	}
+
+	return strings.Join(parts, "\n"), nil
 }
 
-// kubeReadiness waits for the namespace's Deployments to become Available,
-// mirroring the SDK's Deployment readyReplicas polling. It is a no-op when the
-// namespace has no Deployment (matching the SDK's "no deployment => ready").
-func kubeReadiness(namespace string, timeout int64) string {
-	return fmt.Sprintf(`if [ "$(kubectl get deployment -n '%s' -o name 2>/dev/null | wc -l)" -gt 0 ]; then
-  kubectl wait --for=condition=Available deployment --all -n '%s' --timeout=%ds
-fi`, namespace, namespace, timeout)
+// kubeDeploymentNamespaces returns the unique namespaces of the deployments.
+// An empty namespace means "use the current kubeconfig context".
+func kubeDeploymentNamespaces(deployments []k8sDeployment) []string {
+	seen := map[string]struct{}{}
+	namespaces := make([]string, 0, len(deployments))
+	for _, deployment := range deployments {
+		if _, ok := seen[deployment.Namespace]; ok {
+			continue
+		}
+		seen[deployment.Namespace] = struct{}{}
+		namespaces = append(namespaces, deployment.Namespace)
+	}
+	sort.Strings(namespaces)
+	return namespaces
+}
+
+func kubectlNamespaceFlag(namespace string) string {
+	if namespace == "" {
+		return ""
+	}
+	return "-n " + shellSingleQuote(namespace) + " "
+}
+
+// kubeCreateRegistrySecretCommand creates or updates the docker-registry Secret
+// from the registry credential environment variables. Credentials never appear
+// in the generated command text.
+func kubeCreateRegistrySecretCommand(namespace, secretName, registryHost string) string {
+	ns := kubectlNamespaceFlag(namespace)
+	return fmt.Sprintf(
+		`kubectl %screate secret docker-registry %s --docker-server=%s --docker-username="$PIPELINE_SERVICE_REGISTRY_USER" --docker-password="$PIPELINE_SERVICE_REGISTRY_PASS" --dry-run=client -o yaml | kubectl %sapply -f -`,
+		ns,
+		shellSingleQuote(secretName),
+		shellSingleQuote(registryHost),
+		ns,
+	)
+}
+
+// kubePatchImagePullSecretCommand adds the registry Secret to a Deployment's
+// pod template imagePullSecrets using a strategic merge patch (the list merges
+// by name, so existing imagePullSecrets are preserved).
+func kubePatchImagePullSecretCommand(deployment k8sDeployment, secretName string) string {
+	payload, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"imagePullSecrets": []map[string]any{
+						{"name": secretName},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		// Only plain strings are involved; this is unreachable in practice.
+		panic(err)
+	}
+	return fmt.Sprintf(
+		`kubectl %spatch deployment %s --type=strategic -p %s`,
+		kubectlNamespaceFlag(deployment.Namespace),
+		shellSingleQuote(deployment.Name),
+		shellSingleQuote(string(payload)),
+	)
+}
+
+// kubeReadiness waits for the Deployments applied by this step, each in its own
+// namespace, mirroring the SDK's per-Deployment readiness check. It never waits
+// for unrelated Deployments in the namespace. The deadline is shared across all
+// waits; each rollout status receives the remaining time.
+func kubeReadiness(deployments []k8sDeployment, timeout int64) string {
+	if len(deployments) == 0 {
+		return ""
+	}
+	if timeout <= 0 {
+		timeout = 120
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "PIPELINE_KUBE_DEADLINE=$(( $(date +%%s) + %d ))\n", timeout)
+	b.WriteString(`pipeline_kube_diagnostics() {
+  if [ -n "$1" ]; then
+    echo "kubernetes: pods in namespace $1 (diagnostics):"
+    kubectl -n "$1" get pods -o wide 2>&1 || true
+    echo "kubernetes: recent events in namespace $1 (diagnostics):"
+    kubectl -n "$1" get events --sort-by=.lastTimestamp 2>&1 | tail -n 50 || true
+  else
+    echo "kubernetes: pods (current namespace, diagnostics):"
+    kubectl get pods -o wide 2>&1 || true
+    echo "kubernetes: recent events (current namespace, diagnostics):"
+    kubectl get events --sort-by=.lastTimestamp 2>&1 | tail -n 50 || true
+  fi
+}
+pipeline_kube_wait() {
+  _ns="$1"
+  _name="$2"
+  _remaining=$(( PIPELINE_KUBE_DEADLINE - $(date +%s) ))
+  if [ "$_remaining" -le 0 ]; then
+    echo "kubernetes: deployment startup timeout, not ready: ${_ns}${_ns:+/}${_name}" >&2
+    pipeline_kube_diagnostics "$_ns"
+    return 1
+  fi
+  if [ -n "$_ns" ]; then
+    if ! kubectl -n "$_ns" rollout status "deployment/$_name" --timeout="${_remaining}s"; then
+      echo "kubernetes: deployment not ready: $_ns/$_name" >&2
+      pipeline_kube_diagnostics "$_ns"
+      return 1
+    fi
+  else
+    if ! kubectl rollout status "deployment/$_name" --timeout="${_remaining}s"; then
+      echo "kubernetes: deployment not ready: $_name" >&2
+      pipeline_kube_diagnostics "$_ns"
+      return 1
+    fi
+  fi
+}
+`)
+	for _, deployment := range deployments {
+		fmt.Fprintf(&b, "pipeline_kube_wait %s %s\n", shellSingleQuote(deployment.Namespace), shellSingleQuote(deployment.Name))
+	}
+	b.WriteString(`echo "kubernetes: deployments ready"`)
+	return b.String()
 }

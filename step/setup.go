@@ -188,6 +188,14 @@ func (s *Step) Setup(id string, opts ...*Step) error {
 		s.Service.Namespace = expandStepEnv(s.Service.Namespace, s.Environment)
 		s.Service.Kubeconfig = expandStepEnv(s.Service.Kubeconfig, s.Environment)
 
+		// Kubernetes manifests support ${VAR} references like compose files, but
+		// kubectl itself does not interpolate environment variables. Expand the
+		// manifest here so both the local client-go path and the remote kubectl
+		// command path apply the resolved manifest.
+		if isKubernetesServiceType(s.Service.Type) {
+			s.Service.Config = expandStepEnv(s.Service.Config, s.Environment)
+		}
+
 		s.logger.Infof("[workflow][service] use service(type: %s, name: %s) in step(%s)", s.Service.Type, s.Service.Name, s.Name)
 
 		// A remote engine cannot be driven by the Go SDK; generate a command
